@@ -180,6 +180,39 @@ describe('detectRedundantTsImportRules', () => {
       detectRedundantTsImportRules(`rules: { 'import/no-unresolved': 'off', 'import/named': 0 }`)
     ).toEqual([]);
   });
+
+  it('ignores rules that are turned off for TS files in a subsequent override', () => {
+    const cfg = `
+      {
+        files: ['apps/**/*.{ts,tsx,js,jsx}'],
+        rules: {
+          'import/no-unresolved': 'error',
+          'import/named': 'error',
+        },
+      },
+      {
+        files: ['apps/**/*.{ts,tsx}'],
+        rules: {
+          'import/no-unresolved': 'off',
+          'import/named': 'off',
+        },
+      }
+    `;
+    expect(detectRedundantTsImportRules(cfg)).toEqual([]);
+  });
+
+  it('ignores rules enabled only for JS/CJS/MJS files', () => {
+    const cfg = `
+      {
+        files: ['scripts/**/*.{js,cjs,mjs}'],
+        rules: {
+          'import/no-unresolved': 'error',
+          'import/named': 'error',
+        },
+      }
+    `;
+    expect(detectRedundantTsImportRules(cfg)).toEqual([]);
+  });
 });
 
 describe('isRunnerLostJob', () => {

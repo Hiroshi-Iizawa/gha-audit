@@ -17,12 +17,58 @@ const ESLINT_CONFIG_NAMES = [
 
 const REDUNDANT_TS_IMPORT_RULES = ['import/no-unresolved', 'import/named'] as const;
 
+function extractNearestFilesClause(content: string, matchIndex: number): string | undefined {
+  const windowStart = Math.max(0, matchIndex - 500);
+  const before = content.slice(windowStart, matchIndex);
+  // Look for the last `files: [...]` or `"files": [...]` before this rule entry.
+  const filesMatches = [...before.matchAll(/['"]?files['"]?\s*:\s*(\[[\s\S]*?\]|['"][^'"]+['"])/g)];
+  const last = filesMatches.at(-1);
+  return last?.[1];
+}
+
+function isJsOnlyFilesClause(filesClause: string | undefined): boolean {
+  if (!filesClause) return false;
+  const mentionsJs = /\b(?:m|c)?jsx?\b/i.test(filesClause);
+  const mentionsTs = /\b(?:m|c)?tsx?\b/i.test(filesClause);
+  return mentionsJs && !mentionsTs;
+}
+
+function mentionsTsInFilesClause(filesClause: string | undefined): boolean {
+  if (!filesClause) return false;
+  return /\b(?:m|c)?tsx?\b/i.test(filesClause);
+}
+
 export function detectRedundantTsImportRules(content: string): string[] {
   const active: string[] = [];
   for (const rule of REDUNDANT_TS_IMPORT_RULES) {
     const escaped = rule.replace('/', '\\/');
-    const activeRe = new RegExp(`['"]${escaped}['"]\\s*:\\s*(['"](?:error|warn)['"]|[12]|\\[(?:\\s*['"](?:error|warn)['"]|\\s*[12]))`);
-    if (activeRe.test(content)) {
+    const activeRe = new RegExp(
+      `['"]${escaped}['"]\\s*:\\s*(?:['"](?:error|warn)['"]|[12]|\\[(?:\\s*['"](?:error|warn)['"]|\\s*[12]))`,
+      'g'
+    );
+    const offRe = new RegExp(
+      `['"]${escaped}['"]\\s*:\\s*(?:['"]off['"]|0|\\[(?:\\s*['"]off['"]|\\s*0))`,
+      'g'
+    );
+
+    const activeMatches = [...content.matchAll(activeRe)].filter((m) => {
+      const filesClause = extractNearestFilesClause(content, m.index ?? 0);
+      return !isJsOnlyFilesClause(filesClause);
+    });
+    if (activeMatches.length === 0) continue;
+
+    const lastActiveIdx = activeMatches.at(-1)?.index ?? 0;
+    const offMatchesAfter = [...content.matchAll(offRe)].filter(
+      (m) => (m.index ?? 0) > lastActiveIdx
+    );
+
+    // If a subsequent override disables this rule for TS files (or globally), it is not redundant on TS.
+    const disabledForTsAfter = offMatchesAfter.some((m) => {
+      const filesClause = extractNearestFilesClause(content, m.index ?? 0);
+      return !filesClause || mentionsTsInFilesClause(filesClause);
+    });
+
+    if (!disabledForTsAfter) {
       active.push(rule);
     }
   }
