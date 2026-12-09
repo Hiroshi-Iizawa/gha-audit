@@ -1,0 +1,56 @@
+{
+  "name": "gha-audit",
+  "version": "0.1.0",
+  "description": "100% ReadOnly local CLI that audits GitHub Actions workflows and run history to surface concrete CI time, flake, and runner cost savings.",
+  "type": "module",
+  "bin": {
+    "gha-audit": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "README.ja.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "keywords": [
+    "github-actions",
+    "ci-cd",
+    "finops",
+    "devops",
+    "cli",
+    "performance",
+    "audit"
+  ],
+  "author": "Hiroshi Iizawa",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hiroshi-Iizawa/gha-audit.git"
+  },
+  "homepage": "https://github.com/Hiroshi-Iizawa/gha-audit#readme",
+  "bugs": {
+    "url": "https://github.com/Hiroshi-Iizawa/gha-audit/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsup": "^8.3.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
