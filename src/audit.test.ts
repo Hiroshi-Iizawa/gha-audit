@@ -44,6 +44,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -53,6 +54,120 @@ jobs:
     expect(res.missingConcurrency).toBe(false);
     expect(res.missingPathFilter).toBe(false);
     expect(res.missingNodeCache).toBe(false);
+  });
+
+  it('skips missingPathFilter for lifecycle-only PR triggers (e.g. types: [closed])', () => {
+    const yml = `
+name: Post-merge Notify
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo merged
+`;
+    const res = analyzeWorkflowYaml('notify.yml', yml);
+    expect(res.missingConcurrency).toBe(false);
+    expect(res.missingPathFilter).toBe(false);
+  });
+
+  it('skips missingPathFilter for metadata-only PR workflows without checkout', () => {
+    const yml = `
+name: PR Label Check
+on:
+  pull_request:
+    branches: [main]
+concurrency:
+  group: label-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo check labels
+`;
+    const res = analyzeWorkflowYaml('label.yml', yml);
+    expect(res.missingPathFilter).toBe(false);
+  });
+
+  it('skips missingPathFilter when workflow uses dorny/paths-filter or classifier job outputs', () => {
+    const dornyYml = `
+name: Scoped Check
+on:
+  pull_request:
+    branches: [main]
+concurrency:
+  group: scoped-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+`;
+    expect(analyzeWorkflowYaml('dorny.yml', dornyYml).missingPathFilter).toBe(false);
+
+    const classifierYml = `
+name: Coverage Gate
+on:
+  pull_request:
+    branches: [main]
+concurrency:
+  group: cov-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    outputs:
+      run_heavy: \${{ steps.c.outputs.run_heavy }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        run: echo "run_heavy=true" >> "$GITHUB_OUTPUT"
+  heavy:
+    needs: classify
+    if: needs.classify.outputs.run_heavy == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm test
+`;
+    expect(analyzeWorkflowYaml('cov.yml', classifierYml).missingPathFilter).toBe(false);
+  });
+
+  it('skips missingPathFilter for required status checks and rollup upstream workflows', () => {
+    const yml = `
+name: Guard Light
+on:
+  pull_request:
+    branches: [stg]
+concurrency:
+  group: guard-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  guard:
+    name: Light guards (fail-closed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/guard.mjs
+`;
+    expect(analyzeWorkflowYaml('guard.yml', yml).missingPathFilter).toBe(true);
+    expect(
+      analyzeWorkflowYaml('guard.yml', yml, {
+        requiredCheckContexts: new Set(['Light guards (fail-closed)']),
+      }).missingPathFilter
+    ).toBe(false);
+    expect(
+      analyzeWorkflowYaml('guard.yml', yml, {
+        rollupUpstreamNames: new Set(['Guard Light']),
+      }).missingPathFilter
+    ).toBe(false);
   });
 });
 

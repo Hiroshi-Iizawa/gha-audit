@@ -1,9 +1,13 @@
 import { anonymizeReport } from './anonymize.js';
 import { runLiveActionsAudit } from './auditors/live-actions.js';
 import { runStaticEslintAudit } from './auditors/static-eslint.js';
-import { runStaticWorkflowsAudit } from './auditors/static-workflows.js';
+import { collectPrTargetBranches, runStaticWorkflowsAudit } from './auditors/static-workflows.js';
 import { sortFindings } from './formatters.js';
-import { detectRepoFromGit, resolveGitHubToken } from './github-client.js';
+import {
+  detectRepoFromGit,
+  fetchRequiredStatusCheckContexts,
+  resolveGitHubToken,
+} from './github-client.js';
 import type { AuditId, AuditModuleResult, AuditOptions, AuditReport, LiveSummary } from './types.js';
 import { ALL_AUDITS } from './types.js';
 
@@ -15,12 +19,27 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
   const results: AuditModuleResult[] = [];
   let liveSummary: LiveSummary | undefined;
 
-  const staticTasks: Array<Promise<AuditModuleResult>> = [];
-  if (selected.has('workflows')) staticTasks.push(runStaticWorkflowsAudit(options.cwd));
-  if (selected.has('eslint')) staticTasks.push(runStaticEslintAudit(options.cwd));
-
   const wantsLive = !options.offline && (selected.has('bottlenecks') || selected.has('flakes'));
-  const token = wantsLive ? resolveGitHubToken() : undefined;
+  const wantsRequiredChecks = !options.offline && selected.has('workflows') && repo !== 'unknown/repo';
+  const token = wantsLive || wantsRequiredChecks ? resolveGitHubToken() : undefined;
+
+  const staticTasks: Array<Promise<AuditModuleResult>> = [];
+  if (selected.has('workflows')) {
+    staticTasks.push(
+      (async () => {
+        const requiredCheckContexts =
+          wantsRequiredChecks && token
+            ? await fetchRequiredStatusCheckContexts(
+                repo,
+                token,
+                collectPrTargetBranches(options.cwd)
+              )
+            : undefined;
+        return runStaticWorkflowsAudit(options.cwd, { requiredCheckContexts });
+      })()
+    );
+  }
+  if (selected.has('eslint')) staticTasks.push(runStaticEslintAudit(options.cwd));
 
   const livePromise =
     wantsLive && token && repo !== 'unknown/repo'

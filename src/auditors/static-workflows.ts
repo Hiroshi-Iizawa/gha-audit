@@ -3,47 +3,139 @@ import { join } from 'node:path';
 import YAML from 'yaml';
 import type { AuditModuleResult, Finding } from '../types.js';
 
+interface WorkflowJob {
+  name?: string;
+  if?: unknown;
+  needs?: unknown;
+  outputs?: Record<string, unknown>;
+  'runs-on'?: unknown;
+  steps?: Array<{
+    name?: string;
+    uses?: string;
+    with?: Record<string, unknown>;
+    run?: string;
+  }>;
+}
+
 interface WorkflowDoc {
   name?: string;
   on?: unknown;
   concurrency?: unknown;
-  jobs?: Record<
-    string,
-    {
-      name?: string;
-      'runs-on'?: unknown;
-      steps?: Array<{
-        name?: string;
-        uses?: string;
-        with?: Record<string, unknown>;
-        run?: string;
-      }>;
-    }
-  >;
+  jobs?: Record<string, WorkflowJob>;
 }
 
-function getPullRequestTrigger(onField: unknown): { present: boolean; hasPathFilter: boolean } {
-  if (!onField) return { present: false, hasPathFilter: false };
+const CODE_CHANGE_PR_TYPES = new Set(['opened', 'synchronize', 'reopened', 'ready_for_review']);
+
+function getPullRequestTrigger(onField: unknown): {
+  present: boolean;
+  isCodeChangeTrigger: boolean;
+  hasPathFilter: boolean;
+  branches: string[];
+} {
+  if (!onField) {
+    return { present: false, isCodeChangeTrigger: false, hasPathFilter: false, branches: [] };
+  }
   if (typeof onField === 'string') {
-    return { present: onField === 'pull_request', hasPathFilter: false };
+    const present = onField === 'pull_request';
+    return { present, isCodeChangeTrigger: present, hasPathFilter: false, branches: [] };
   }
   if (Array.isArray(onField)) {
-    return { present: onField.includes('pull_request'), hasPathFilter: false };
+    const present = onField.includes('pull_request');
+    return { present, isCodeChangeTrigger: present, hasPathFilter: false, branches: [] };
   }
   if (typeof onField === 'object') {
     const rec = onField as Record<string, unknown>;
-    if (!('pull_request' in rec)) return { present: false, hasPathFilter: false };
+    if (!('pull_request' in rec)) {
+      return { present: false, isCodeChangeTrigger: false, hasPathFilter: false, branches: [] };
+    }
     const pr = rec.pull_request;
     if (pr && typeof pr === 'object') {
       const prObj = pr as Record<string, unknown>;
-      const hasPathFilter =
-        Array.isArray(prObj.paths) ||
-        Array.isArray(prObj['paths-ignore']);
-      return { present: true, hasPathFilter };
+      const hasPathFilter = Array.isArray(prObj.paths) || Array.isArray(prObj['paths-ignore']);
+      const types = Array.isArray(prObj.types)
+        ? prObj.types.filter((t): t is string => typeof t === 'string')
+        : null;
+      const isCodeChangeTrigger =
+        types === null || types.length === 0 || types.some((t) => CODE_CHANGE_PR_TYPES.has(t));
+      const branches = Array.isArray(prObj.branches)
+        ? prObj.branches.filter((b): b is string => typeof b === 'string')
+        : [];
+      return { present: true, isCodeChangeTrigger, hasPathFilter, branches };
     }
-    return { present: true, hasPathFilter: false };
+    return { present: true, isCodeChangeTrigger: true, hasPathFilter: false, branches: [] };
   }
-  return { present: false, hasPathFilter: false };
+  return { present: false, isCodeChangeTrigger: false, hasPathFilter: false, branches: [] };
+}
+
+function getWorkflowRunTargets(onField: unknown): string[] {
+  if (!onField || typeof onField !== 'object' || Array.isArray(onField)) return [];
+  const wr = (onField as Record<string, unknown>).workflow_run;
+  if (!wr || typeof wr !== 'object') return [];
+  const workflows = (wr as Record<string, unknown>).workflows;
+  return Array.isArray(workflows)
+    ? workflows.filter((w): w is string => typeof w === 'string')
+    : [];
+}
+
+function hasInJobPathFiltering(jobs: Record<string, WorkflowJob>): boolean {
+  const jobEntries = Object.entries(jobs);
+  let hasOutputsClassifierJob = false;
+  let hasNeedsOutputsGate = false;
+
+  for (const [, job] of jobEntries) {
+    const steps = job?.steps ?? [];
+    for (const step of steps) {
+      const uses = step?.uses ?? '';
+      if (
+        uses.startsWith('dorny/paths-filter@') ||
+        uses.startsWith('tj-actions/changed-files@')
+      ) {
+        return true;
+      }
+    }
+    if (job?.outputs && Object.keys(job.outputs).length > 0) {
+      hasOutputsClassifierJob = true;
+    }
+    if (typeof job?.if === 'string' && /needs\.[^.\s]+\.outputs\./.test(job.if)) {
+      hasNeedsOutputsGate = true;
+    }
+  }
+
+  // A classifier/plan job that exposes outputs and gates downstream jobs via `if: needs.<job>.outputs.*`
+  // is the standard GitHub Actions pattern for skipping heavy work on required checks without `paths:`.
+  return hasOutputsClassifierJob && hasNeedsOutputsGate;
+}
+
+function hasAnyCheckoutStep(jobs: Record<string, WorkflowJob>): boolean {
+  for (const job of Object.values(jobs)) {
+    for (const step of job?.steps ?? []) {
+      if ((step?.uses ?? '').startsWith('actions/checkout@')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isRequiredWorkflow(
+  doc: WorkflowDoc,
+  requiredCheckContexts?: Set<string>,
+  rollupUpstreamNames?: Set<string>
+): boolean {
+  if (doc.name && rollupUpstreamNames?.has(doc.name)) {
+    return true;
+  }
+  if (!requiredCheckContexts || requiredCheckContexts.size === 0) {
+    return false;
+  }
+  if (doc.name && requiredCheckContexts.has(doc.name)) {
+    return true;
+  }
+  for (const [jobId, job] of Object.entries(doc.jobs ?? {})) {
+    if (requiredCheckContexts.has(jobId)) return true;
+    if (job?.name && requiredCheckContexts.has(job.name)) return true;
+  }
+  return false;
 }
 
 function hasCancelInProgress(concurrency: unknown): boolean {
@@ -54,15 +146,24 @@ function hasCancelInProgress(concurrency: unknown): boolean {
   return false;
 }
 
+export interface AnalyzeWorkflowOptions {
+  requiredCheckContexts?: Set<string>;
+  rollupUpstreamNames?: Set<string>;
+}
+
 export function analyzeWorkflowYaml(
   filename: string,
-  content: string
+  content: string,
+  options: AnalyzeWorkflowOptions = {}
 ): {
   missingConcurrency: boolean;
   missingPathFilter: boolean;
   missingNodeCache: boolean;
   missingDockerCache: boolean;
   isPrWorkflow: boolean;
+  workflowName?: string;
+  prBranches: string[];
+  workflowRunTargets: string[];
 } {
   let doc: WorkflowDoc | null = null;
   try {
@@ -74,6 +175,8 @@ export function analyzeWorkflowYaml(
       missingNodeCache: false,
       missingDockerCache: false,
       isPrWorkflow: false,
+      prBranches: [],
+      workflowRunTargets: [],
     };
   }
   if (!doc || typeof doc !== 'object') {
@@ -83,17 +186,25 @@ export function analyzeWorkflowYaml(
       missingNodeCache: false,
       missingDockerCache: false,
       isPrWorkflow: false,
+      prBranches: [],
+      workflowRunTargets: [],
     };
   }
 
   const pr = getPullRequestTrigger(doc.on);
-  const missingConcurrency = pr.present && !hasCancelInProgress(doc.concurrency);
-  const missingPathFilter = pr.present && !pr.hasPathFilter;
+  const jobs = doc.jobs ?? {};
+  const missingConcurrency = pr.isCodeChangeTrigger && !hasCancelInProgress(doc.concurrency);
+  const skipPathFilter =
+    !pr.isCodeChangeTrigger ||
+    pr.hasPathFilter ||
+    !hasAnyCheckoutStep(jobs) ||
+    hasInJobPathFiltering(jobs) ||
+    isRequiredWorkflow(doc, options.requiredCheckContexts, options.rollupUpstreamNames);
+  const missingPathFilter = pr.present && !skipPathFilter;
 
   let missingNodeCache = false;
   let missingDockerCache = false;
 
-  const jobs = doc.jobs ?? {};
   for (const job of Object.values(jobs)) {
     const steps = job?.steps ?? [];
     for (const step of steps) {
@@ -123,10 +234,38 @@ export function analyzeWorkflowYaml(
     missingNodeCache,
     missingDockerCache,
     isPrWorkflow: pr.present,
+    workflowName: doc.name,
+    prBranches: pr.branches,
+    workflowRunTargets: getWorkflowRunTargets(doc.on),
   };
 }
 
-export async function runStaticWorkflowsAudit(cwd: string): Promise<AuditModuleResult> {
+export function collectPrTargetBranches(cwd: string): string[] {
+  const wfDir = join(cwd, '.github', 'workflows');
+  if (!existsSync(wfDir)) return [];
+  const branches = new Set<string>();
+  const files = readdirSync(wfDir)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .sort();
+  for (const f of files) {
+    try {
+      const content = readFileSync(join(wfDir, f), 'utf8');
+      const doc = YAML.parse(content) as WorkflowDoc | null;
+      if (!doc || typeof doc !== 'object') continue;
+      for (const b of getPullRequestTrigger(doc.on).branches) {
+        if (!b.includes('*') && !b.startsWith('!')) branches.add(b);
+      }
+    } catch {
+      // Ignore malformed YAML
+    }
+  }
+  return [...branches];
+}
+
+export async function runStaticWorkflowsAudit(
+  cwd: string,
+  options: { requiredCheckContexts?: Set<string> } = {}
+): Promise<AuditModuleResult> {
   const start = Date.now();
   const wfDir = join(cwd, '.github', 'workflows');
   if (!existsSync(wfDir)) {
@@ -143,14 +282,31 @@ export async function runStaticWorkflowsAudit(cwd: string): Promise<AuditModuleR
     .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
     .sort();
 
+  const contents = files.map((f) => ({
+    file: f,
+    content: readFileSync(join(wfDir, f), 'utf8'),
+  }));
+
+  // First pass: discover workflows referenced by any `on.workflow_run.workflows` rollup aggregator.
+  // Adding `paths:` to an upstream workflow breaks the rollup when skipped, so exclude them.
+  const rollupUpstreamNames = new Set<string>();
+  for (const { file, content } of contents) {
+    const pre = analyzeWorkflowYaml(file, content);
+    for (const target of pre.workflowRunTargets) {
+      rollupUpstreamNames.add(target);
+    }
+  }
+
   const noConcurrency: string[] = [];
   const noPathFilter: string[] = [];
   const noNodeCache: string[] = [];
   const noDockerCache: string[] = [];
 
-  for (const f of files) {
-    const content = readFileSync(join(wfDir, f), 'utf8');
-    const res = analyzeWorkflowYaml(f, content);
+  for (const { file: f, content } of contents) {
+    const res = analyzeWorkflowYaml(f, content, {
+      requiredCheckContexts: options.requiredCheckContexts,
+      rollupUpstreamNames,
+    });
     if (res.missingConcurrency) noConcurrency.push(`.github/workflows/${f}`);
     if (res.missingPathFilter) noPathFilter.push(`.github/workflows/${f}`);
     if (res.missingNodeCache) noNodeCache.push(`.github/workflows/${f}`);
